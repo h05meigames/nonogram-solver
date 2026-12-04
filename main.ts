@@ -11,11 +11,17 @@
 //   1. Exact line solving: for each row and column, prefix/suffix dynamic
 //      programming over the clue finds the cells every placement agrees on.
 //      Lines are re-solved to a fixed point over a worklist.
-//   2. Probing: every unknown cell is tried filled and empty (on copies, with
+//   2. Placement probing (v2): a line with only a few placements is tried
+//      placement by placement; a placement that contradicts is eliminated,
+//      cells every surviving placement agrees on are forced.
+//   3. Probing: every unknown cell is tried filled and empty (on copies, with
 //      line solving); a value that contradicts is ruled out, and cells both
 //      trials agree on are forced. Passes repeat while they keep paying off.
-//   3. Depth-first search over single cells (filled first) of the most
-//      constrained line, with line solving at every node.
+//   4. Depth-first search over whole line placements (v2): the search
+//      branches on the placements of the line with the fewest placements
+//      (when that number is small), setting a whole line at once instead of
+//      a single cell; only when every line has many placements does it fall
+//      back to single-cell branching on the most constrained line.
 // A puzzle with more than one solution is answered with the first one found;
 // a puzzle with no solution, or one whose search budget runs out, is answered
 // with its propagated partial grid (unknown cells empty), still in the stated
@@ -172,6 +178,135 @@ function solveLine(cells, blocks, out, n) {
   return true;
 }
 
+// ---- placements of one line (v2) ------------------------------------------
+// countPlacements: how many placements of `blocks` fit `cells`
+// (UNKNOWN/EMPTY/FILLED), capped at cap+1 (returns cap+1 when there are more).
+// Forward DP over blocks x prefix, counting with the cap so the numbers stay
+// small; each call counts as one unit of work.
+function countPlacements(cells, blocks, cap) {
+  workUsed++;
+  const n = cells.length;
+  const m = blocks.length;
+  const W = n + 1;
+  const filledPre = new Int32Array(n + 1);
+  const emptyPre = new Int32Array(n + 1);
+  for (let i = 0; i < n; i++) {
+    filledPre[i + 1] = filledPre[i] + (cells[i] === FILLED ? 1 : 0);
+    emptyPre[i + 1] = emptyPre[i] + (cells[i] === EMPTY ? 1 : 0);
+  }
+  const noFilled = (a, b) => filledPre[b] - filledPre[a] === 0;
+  const noEmpty = (a, b) => emptyPre[b] - emptyPre[a] === 0;
+  const LIM = cap + 1;
+  const T = new Float64Array((m + 1) * W);
+  for (let i = 0; i <= n; i++) T[i] = noFilled(0, i) ? 1 : 0;
+  for (let k = 1; k <= m; k++) {
+    const b = blocks[k - 1];
+    const base = k * W;
+    const pb = (k - 1) * W;
+    for (let i = 1; i <= n; i++) {
+      let v = 0;
+      if (cells[i - 1] !== FILLED) v += T[base + i - 1];
+      if (i >= b && noEmpty(i - b, i)) {
+        if (i - b === 0) {
+          if (k === 1) v += 1;
+        } else if (cells[i - b - 1] !== FILLED) v += T[pb + i - b - 1];
+      }
+      T[base + i] = v > LIM ? LIM : v;
+    }
+  }
+  return Math.min(T[m * W + n], LIM);
+}
+
+// Suffix feasibility table R[k][i]: blocks k..m-1 fit in cells[i..n).
+// Same recurrence as solveLine's R table.
+function suffixTable(cells, blocks) {
+  const n = cells.length;
+  const m = blocks.length;
+  const W = n + 1;
+  const R = new Uint8Array((m + 1) * W);
+  const filledPre = new Int32Array(n + 1);
+  const emptyPre = new Int32Array(n + 1);
+  for (let i = 0; i < n; i++) {
+    filledPre[i + 1] = filledPre[i] + (cells[i] === FILLED ? 1 : 0);
+    emptyPre[i + 1] = emptyPre[i] + (cells[i] === EMPTY ? 1 : 0);
+  }
+  const noFilled = (a, b) => filledPre[b] - filledPre[a] === 0;
+  const noEmpty = (a, b) => emptyPre[b] - emptyPre[a] === 0;
+  for (let i = 0; i <= n; i++) R[m * W + i] = noFilled(i, n) ? 1 : 0;
+  for (let k = m - 1; k >= 0; k--) {
+    const b = blocks[k];
+    const base = k * W;
+    const next = (k + 1) * W;
+    for (let i = n - 1; i >= 0; i--) {
+      let v = 0;
+      if (cells[i] !== FILLED && R[base + i + 1]) v = 1;
+      else if (i + b <= n && noEmpty(i, i + b)) {
+        if (i + b === n) {
+          if (k === m - 1) v = 1;
+        } else if (cells[i + b] !== FILLED && R[next + i + b + 1]) v = 1;
+      }
+      R[base + i] = v;
+    }
+  }
+  return R;
+}
+
+// enumPlacements: every placement of `blocks` that fits `cells`, each as an
+// Int8Array of FILLED/EMPTY of length n. Caller must have counted first and
+// only call this when the count is small (<= limit). Returns null if the
+// backtracking exceeds `stepBudget` steps (caller then falls back).
+function enumPlacements(cells, blocks, limit, stepBudget) {
+  workUsed++;
+  const n = cells.length;
+  const m = blocks.length;
+  const R = suffixTable(cells, blocks);
+  const W = n + 1;
+  const filledPre = new Int32Array(n + 1);
+  const emptyPre = new Int32Array(n + 1);
+  for (let i = 0; i < n; i++) {
+    filledPre[i + 1] = filledPre[i] + (cells[i] === FILLED ? 1 : 0);
+    emptyPre[i + 1] = emptyPre[i] + (cells[i] === EMPTY ? 1 : 0);
+  }
+  const noFilled = (a, b) => filledPre[b] - filledPre[a] === 0;
+  const noEmpty = (a, b) => emptyPre[b] - emptyPre[a] === 0;
+  const out = [];
+  const cur = new Int8Array(n).fill(EMPTY);
+  let steps = 0;
+  function rec(k, pos) {
+    if (out.length >= limit) return true;
+    if (++steps > stepBudget) return false;
+    if (k === m) {
+      if (!noFilled(pos, n)) return true;
+      for (let i = pos; i < n; i++) cur[i] = EMPTY;
+      out.push(cur.slice());
+      return true;
+    }
+    const b = blocks[k];
+    for (let s = pos; s + b <= n; s++) {
+      if (!noFilled(pos, s)) break;
+      if (!noEmpty(s, s + b)) continue;
+      for (let i = pos; i < s; i++) cur[i] = EMPTY;
+      for (let i = s; i < s + b; i++) cur[i] = FILLED;
+      if (s + b === n) {
+        if (k + 1 !== m) continue;
+        out.push(cur.slice());
+        if (out.length >= limit) return true;
+        continue;
+      }
+      // Separator cell after the block must not be a known FILLED cell,
+      // and the remaining blocks must fit after it.
+      if (cells[s + b] === FILLED) continue;
+      if (!R[(k + 1) * W + s + b + 1]) continue;
+      cur[s + b] = EMPTY;
+      if (!rec(k + 1, s + b + 1)) return false;
+      if (out.length >= limit) return true;
+    }
+    return true;
+  }
+  if (!rec(0, 0)) return null;
+  return out;
+}
+
 // ---- propagation to a fixed point -----------------------------------------
 // Solves lines over a worklist, applying forced cells and re-solving only the
 // lines that cross a newly forced cell, until nothing changes. dirtyIds, when
@@ -240,6 +375,10 @@ function propagate(grid, W, H, rows, cols, dirtyIds) {
 function probe(grid, W, H, rows, cols, workCap) {
   const start = propagate(grid, W, H, rows, cols, null);
   if (start.status !== 'stuck') return start;
+  // v2: placement probing first — it settles whole lines at once where a
+  // line has only a few placements, which cell probing cannot see.
+  const pl = probeLines(grid, W, H, rows, cols, workCap);
+  if (pl.status !== 'stuck') return pl;
   let determined = 0;
   for (let pass = 0; pass < 10; pass++) {
     const passWorkBefore = workUsed;
@@ -316,6 +455,156 @@ function countNew(base, trial) {
   return n;
 }
 
+// Dirty lines for a whole-line placement: the line itself plus every line
+// crossing it (a placement sets many cells at once, so every crossing line
+// must be re-solved — queuing only the placed line would leave
+// contradictions in the crossing lines undetected).
+function placementDirty(id, W, H) {
+  const dirty = [id];
+  if (id < H) {
+    for (let x = 0; x < W; x++) dirty.push(H + x);
+  } else {
+    for (let y = 0; y < H; y++) dirty.push(y);
+  }
+  return dirty;
+}
+
+// ---- line helpers for placement branching (v2) ---------------------------
+// Copy line `id` (0..H-1 rows, H..H+W-1 columns) out of the grid.
+function extractLine(grid, W, H, id, buf) {
+  if (id < H) {
+    const base = id * W;
+    for (let x = 0; x < W; x++) buf[x] = grid[base + x];
+  } else {
+    const x = id - H;
+    for (let y = 0; y < H; y++) buf[y] = grid[y * W + x];
+  }
+  return buf;
+}
+
+// Write a placement (FILLED/EMPTY per cell of the line) into the grid;
+// cells already known agree with it by construction.
+function applyPlacement(grid, W, H, id, placement) {
+  if (id < H) {
+    const base = id * W;
+    for (let x = 0; x < W; x++) grid[base + x] = placement[x];
+  } else {
+    const x = id - H;
+    for (let y = 0; y < H; y++) grid[y * W + x] = placement[y];
+  }
+}
+
+// Lines ordered by fewest unknown cells first (only lines with unknowns),
+// at most `limit` of them. Deterministic: ties keep line-id order.
+function mostConstrainedLines(grid, W, H, limit) {
+  const scored = [];
+  for (let y = 0; y < H; y++) {
+    let c = 0;
+    for (let x = 0; x < W; x++) if (grid[y * W + x] === UNKNOWN) c++;
+    if (c > 0) scored.push([c, y]);
+  }
+  for (let x = 0; x < W; x++) {
+    let c = 0;
+    for (let y = 0; y < H; y++) if (grid[y * W + x] === UNKNOWN) c++;
+    if (c > 0) scored.push([c, H + x]);
+  }
+  scored.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  return scored.slice(0, limit).map((s) => s[1]);
+}
+
+// Placement probing (v2): for the most constrained lines with few
+// placements, try every placement; a placement that contradicts is out, a
+// lone survivor is applied whole, and cells every survivor agrees on are
+// forced. Repeats while it keeps setting cells. Returns the settle status.
+function probeLines(grid, W, H, rows, cols, workCap) {
+  const lineBuf = new Int8Array(Math.max(W, H));
+  for (let pass = 0; pass < 6; pass++) {
+    let moved = false;
+    for (const id of mostConstrainedLines(grid, W, H, 12)) {
+      if (workUsed >= workCap) return { status: 'stuck', unknown: countUnknown(grid) };
+      const isRow = id < H;
+      const n = isRow ? W : H;
+      const blocks = isRow ? rows[id] : cols[id - H];
+      extractLine(grid, W, H, id, lineBuf);
+      const count = countPlacements(lineBuf.subarray(0, n), blocks, 9);
+      if (count < 2 || count > 8) continue;
+      const placements = enumPlacements(lineBuf.subarray(0, n), blocks, 8, 20000);
+      if (placements === null || placements.length !== count) continue;
+      const survivors = [];
+      for (const p of placements) {
+        if (workUsed >= workCap) return { status: 'stuck', unknown: countUnknown(grid) };
+        const trial = grid.slice();
+        applyPlacement(trial, W, H, id, p);
+        const r = propagate(trial, W, H, rows, cols, placementDirty(id, W, H));
+        if (r.status === 'solved') {
+          grid.set(trial);
+          return { status: 'solved', unknown: 0 };
+        }
+        if (r.status !== 'contradiction') survivors.push(trial);
+      }
+      if (survivors.length === 0) return { status: 'contradiction', unknown: countUnknown(grid) };
+      if (survivors.length === 1) {
+        grid.set(survivors[0]);
+        moved = true;
+        continue;
+      }
+      let changed = false;
+      for (let i = 0; i < grid.length; i++) {
+        if (grid[i] !== UNKNOWN) continue;
+        const v = survivors[0][i];
+        if (v === UNKNOWN) continue;
+        let agree = true;
+        for (let s = 1; s < survivors.length; s++) {
+          if (survivors[s][i] !== v) {
+            agree = false;
+            break;
+          }
+        }
+        if (agree) {
+          grid[i] = v;
+          changed = true;
+        }
+      }
+      if (changed) {
+        moved = true;
+        const r = propagate(grid, W, H, rows, cols, null);
+        if (r.status !== 'stuck') return r;
+      }
+    }
+    if (!moved) break;
+  }
+  return { status: 'stuck', unknown: countUnknown(grid) };
+}
+
+// Pick the DFS branch line (v2): among the most constrained lines, the one
+// with the fewest placements (counted with cap BRANCH_MAX+1). Returns
+// {id, placements} when that count is 2..BRANCH_MAX, else null (caller falls
+// back to single-cell branching).
+const BRANCH_MAX = 64;
+function pickBranchLine(grid, W, H, rows, cols) {
+  const lineBuf = new Int8Array(Math.max(W, H));
+  let best = null;
+  for (const id of mostConstrainedLines(grid, W, H, 10)) {
+    const isRow = id < H;
+    const n = isRow ? W : H;
+    const blocks = isRow ? rows[id] : cols[id - H];
+    extractLine(grid, W, H, id, lineBuf);
+    const count = countPlacements(lineBuf.subarray(0, n), blocks, BRANCH_MAX);
+    if (count >= 2 && count <= BRANCH_MAX && (best === null || count < best.count)) {
+      best = { id, count };
+      if (count === 2) break;
+    }
+  }
+  if (best === null) return null;
+  const isRow = best.id < H;
+  const n = isRow ? W : H;
+  const blocks = isRow ? rows[best.id] : cols[best.id - H];
+  extractLine(grid, W, H, best.id, lineBuf);
+  const placements = enumPlacements(lineBuf.subarray(0, n), blocks, BRANCH_MAX, 50000);
+  if (placements === null || placements.length !== best.count) return null;
+  return { id: best.id, placements };
+}
+
 // ---- branching ------------------------------------------------------------
 // The line with the fewest unknown cells (> 0); its first unknown cell.
 // Rows are scanned before columns, so ties resolve deterministically.
@@ -366,18 +655,40 @@ function solvePuzzle(puzzle) {
   const dfsCap =
     settled.unknown > HOPELESS_UNKNOWN ? DFS_LOTTERY_WORK : WORK_PER_PUZZLE;
   const dfsPuzzleCap = Math.min(workUsed + dfsCap, WORK_TOTAL);
-  // Iterative depth-first search; each frame tries FILLED first, then EMPTY.
-  const stack = [{ grid: start, cell: -1, next: 0 }];
+  // Iterative depth-first search. A frame branches either over the
+  // placements of one line (v2: `placements`, whole line at once) or over a
+  // single cell (FILLED first, then EMPTY).
+  const stack = [{ grid: start, cell: -1, next: 0, placements: null, lineId: -1 }];
   while (stack.length > 0) {
     if (workUsed >= dfsPuzzleCap) return { grid: stack[stack.length - 1].grid, solved: false };
     const frame = stack[stack.length - 1];
+    if (frame.placements === null && frame.cell === -1) {
+      const branch = pickBranchLine(frame.grid, W, H, rows, cols);
+      if (branch !== null) {
+        frame.placements = branch.placements;
+        frame.lineId = branch.id;
+      } else {
+        frame.cell = pickBranchCell(frame.grid, W, H);
+        if (frame.cell === -1) return { grid: frame.grid, solved: true };
+      }
+    }
+    if (frame.placements !== null) {
+      if (frame.next >= frame.placements.length) {
+        stack.pop();
+        continue;
+      }
+      const placement = frame.placements[frame.next++];
+      const child = frame.grid.slice();
+      applyPlacement(child, W, H, frame.lineId, placement);
+      const res = propagate(child, W, H, rows, cols, placementDirty(frame.lineId, W, H));
+      if (res.status === 'contradiction') continue;
+      if (res.status === 'solved') return { grid: child, solved: true };
+      stack.push({ grid: child, cell: -1, next: 0, placements: null, lineId: -1 });
+      continue;
+    }
     if (frame.next >= 2) {
       stack.pop();
       continue;
-    }
-    if (frame.cell === -1) {
-      frame.cell = pickBranchCell(frame.grid, W, H);
-      if (frame.cell === -1) return { grid: frame.grid, solved: true };
     }
     const value = frame.next === 0 ? FILLED : EMPTY;
     frame.next++;
@@ -388,7 +699,7 @@ function solvePuzzle(puzzle) {
     const res = propagate(child, W, H, rows, cols, [y, H + x]);
     if (res.status === 'contradiction') continue;
     if (res.status === 'solved') return { grid: child, solved: true };
-    stack.push({ grid: child, cell: -1, next: 0 });
+    stack.push({ grid: child, cell: -1, next: 0, placements: null, lineId: -1 });
   }
   return { grid: start, solved: false };
 }

@@ -17,12 +17,16 @@ run: it reads `$MAKEFUN_INPUT_DIR/<id>/puzzle.txt` and writes
 - **Exact line solving:** for each row and column, prefix/suffix dynamic
   programming over the clue enumerates what every placement allows, and cells
   forced in all placements are fixed. Lines are re-solved to a fixed point.
+- **Placement probing:** a line with only a few placements is tried
+  placement by placement; a placement that contradicts is eliminated, and
+  cells every surviving placement agrees on are forced.
 - **Probing:** every unknown cell is tried filled and empty; a value that
   contradicts is ruled out, and cells both trials agree on are forced.
 - **Deterministic search:** when probing stalls, depth-first search branches
-  on a single cell of the most constrained line (filled first), with the same
-  propagation at every node. The search budget is counted in line solves,
-  never in wall-clock time, so two runs write byte-identical output.
+  on the placements of the line with the fewest placements (a whole line at
+  once), falling back to single-cell branching on the most constrained line
+  when every line has many placements. The search budget is counted in line
+  solves, never in wall-clock time, so two runs write byte-identical output.
 - **Any valid grid counts:** a puzzle with more than one solution is answered
   with the first one found; a puzzle with no solution is answered with its
   propagated partial grid (unknown cells empty), still in the stated format.
